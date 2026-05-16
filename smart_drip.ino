@@ -3,16 +3,11 @@
 #include <ESP8266HTTPClient.h>
 #include <WiFiClient.h>
 #include <ArduinoJson.h>
-
 #include <OneWire.h>
 #include <DallasTemperature.h>
-
 #include <Firebase_ESP_Client.h>
 #include <time.h>
 
-// =====================================================
-// PIN CONFIG
-// =====================================================
 const int sensorPin = A0;
 
 #define ONE_WIRE_BUS D2
@@ -21,15 +16,9 @@ DallasTemperature sensors(&oneWire);
 
 #define RELAY_PIN D5
 
-// Relay aktif HIGH (bukan active low)
-// Jika lampu hijau menyala saat standby dengan konfigurasi LOW/HIGH,
-// berarti relay Anda active HIGH
 #define PUMP_ON HIGH
 #define PUMP_OFF LOW
 
-// =====================================================
-// FIREBASE CONFIG
-// =====================================================
 #define API_KEY "AIzaSyCCoSzJ5qRmjgGY-5tHKq2AyUh6JFkMzdQ"
 #define DATABASE_URL "https://smart-drip-iot-default-rtdb.firebaseio.com"
 
@@ -40,20 +29,14 @@ FirebaseData fbdo;
 FirebaseAuth auth;
 FirebaseConfig config;
 
-// =====================================================
-// TIME CONFIG
-// =====================================================
 const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = 25200; // WIB GMT+7
 const int daylightOffset_sec = 0;
 
 //hasil kalibrasi sensor kelembapan tanah
-const int SOIL_DRY_RAW = 1023;
-const int SOIL_WET_RAW = 0;
+const int SOIL_DRY_RAW = 802;
+const int SOIL_WET_RAW = 319;
 
-// =====================================================
-// GLOBAL SENSOR DATA
-// =====================================================
 int soilRaw = 0;
 float soilPercent = 0.0;
 float currentTemp = 0.0;
@@ -62,41 +45,48 @@ float dailyTmax = -999.0;
 float dailyTmin = 999.0;
 int lastResetYday = -1;
 
-// =====================================================
-// ETc DATA
-// =====================================================
-float latestET0 = 0.0;
-float latestETc = 0.0;
+// Simpan tanggal kemarin untuk logging yang benar
+String previousDate = "";
+
+float realtimeET0 = 0.0;
+float realtimeETc = 0.0;
+float correctedETc = 0.0;
+float activeETc = 0.0;
+
 float latestRa = 0.0;
 float latestKc = 0.0;
 int latestPlantAge = 30;
 float latestLatitude = -6.9757558;
 float latestLongitude = 107.5762;
 
-// =====================================================
-// OPEN-METEO FORECAST DATA
-// =====================================================
-float forecastTmax = -999.0;
-float forecastTmin = 999.0;
-bool forecastValid = false;
-unsigned long lastForecastAttempt = 0;
-const unsigned long forecastRetryInterval = 3600000; // 1 jam
-
+// Data kemarin untuk baseline correction
 float yesterdayETc = 0.0;
-float correctedETc = 0.0;
-float correctionRatio = 1.0;
+float yesterdayTmax = -999.0;
+float yesterdayTmin = 999.0;
+bool correctionDoneToday = false; // Flag: koreksi sudah dilakukan hari ini
 
-// =====================================================
-// TIMER
-// =====================================================
+const int START_HOUR = 0;
+const int END_HOUR = 23;
+const float TEMP_CORRECTION_THRESHOLD = 1.0; // °C
+
+// Array untuk data suhu per jam
+float sensorYesterdayTemp[24];
+bool validYesterdayTemp[24];
+float forecastHourlyTemp[24];
+bool validForecastTemp[24];
+float correctedHourlyTemp[24];
+
+float correctedTmax = -999.0;
+float correctedTmin = 999.0;
+
 unsigned long lastSensorMillis = 0;
-const unsigned long intervalSensor = 5000;
+const unsigned long intervalSensor = 3000;
 
 unsigned long lastEtcMillis = 0;
 const unsigned long intervalEtc = 60000;
   
 unsigned long lastControlMillis = 0;
-const unsigned long intervalControl = 1000;
+const unsigned long intervalControl = 3000;
 
 int lastSavedHour = -1;
 int hourlyDataCounter = 0; // Counter untuk data_001, data_002, dst
@@ -105,15 +95,9 @@ int lastEtcHistoryHour = -1;
 
 String lastScheduleRunKey = "";
 
-// =====================================================
-// NO_FUZZY_ETC COOLDOWN
-// =====================================================
 unsigned long lastPumpStopMillis = 0;
 const unsigned long pumpCooldownMillis = 60000; // 60 detik cooldown
 
-// =====================================================
-// PUMP STATE
-// =====================================================
 bool pumpRunning = false;
 unsigned long pumpStartMillis = 0;
 unsigned long pumpDurationMillis = 0;
@@ -124,11 +108,12 @@ int runningWaterVolume = 0;
 String runningMode = "";
 String pumpStartTime = "";
 
-// =====================================================
-// TABEL Ra NORTHERN HEMISPHERE
-// Index latitude: 0,2,4,...,70 derajat
-// Index bulan: 0=Jan, 1=Feb, ..., 11=Des
-// =====================================================
+// State khusus mode NO_ETC_FUZZY threshold
+bool thresholdPumpRunning = false;
+unsigned long thresholdPumpStartMillis = 0;
+String thresholdPumpStartTime = "";
+
+
 const float RA_NORTH[36][12] = {
   {36.2, 37.5, 37.9, 36.8, 34.8, 33.4, 33.9, 35.7, 37.2, 37.4, 36.3, 35.6}, // 0
   {35.4, 37.0, 37.8, 37.1, 35.4, 34.2, 34.6, 36.1, 37.3, 37.0, 35.6, 34.8}, // 2
@@ -168,11 +153,6 @@ const float RA_NORTH[36][12] = {
   {0.0, 2.6, 10.4, 23.0, 35.2, 42.5, 39.4, 28.0, 14.9, 4.9, 0.1, 0.0}  // 70
 };
 
-// =====================================================
-// TABEL Ra SOUTHERN HEMISPHERE
-// Index latitude: 0,2,4,...,70 derajat
-// Index bulan: 0=Jan, 1=Feb, ..., 11=Des
-// =====================================================
 const float RA_SOUTH[36][12] = {
   {36.2, 37.5, 37.9, 36.8, 34.8, 33.4, 33.9, 35.7, 37.2, 37.4, 36.3, 35.6}, // 0
   {36.9, 37.9, 38.0, 36.4, 34.1, 32.6, 33.1, 35.2, 37.1, 37.7, 37.0, 36.4}, // 2
@@ -212,9 +192,7 @@ const float RA_SOUTH[36][12] = {
   {41.4, 28.6, 15.8, 4.9, 0.2, 0.0, 0.0, 2.2, 10.7, 23.5, 37.3, 45.3}  // 70
 };
 
-// =====================================================
-// TIME FUNCTIONS
-// =====================================================
+
 bool getTimeInfo(struct tm &timeinfo) {
   time_t now = time(nullptr);
 
@@ -264,6 +242,23 @@ String getDateString() {
   return dateStr;
 }
 
+String getYesterdayDateString() {
+  time_t now = time(nullptr);
+  
+  if (now < 100000) {
+    return "";
+  }
+  
+  time_t yesterday = now - 86400; // 24 jam
+  struct tm timeinfo;
+  localtime_r(&yesterday, &timeinfo);
+  
+  char dateBuffer[12];
+  strftime(dateBuffer, sizeof(dateBuffer), "%Y-%m-%d", &timeinfo);
+  
+  return String(dateBuffer);
+}
+
 String getCurrentHHMM() {
   struct tm timeinfo;
 
@@ -275,27 +270,19 @@ String getCurrentHHMM() {
 }
 
 void waitForTimeSync() {
-  Serial.print("Sync NTP");
 
   unsigned long startMillis = millis();
 
   while (time(nullptr) < 100000 && millis() - startMillis < 15000) {
-    Serial.print(".");
     delay(500);
   }
 
-  Serial.println();
 
   if (time(nullptr) >= 100000) {
-    Serial.println("NTP synced");
   } else {
-    Serial.println("NTP sync timeout");
   }
 }
 
-// =====================================================
-// SOIL FUNCTION
-// =====================================================
 float convertSoilRawToPercent(int rawValue) {
   float percent;
 
@@ -309,9 +296,7 @@ float convertSoilRawToPercent(int rawValue) {
   return percent;
 }
 
-// =====================================================
-// Kc & Ra FUNCTION
-// =====================================================
+
 float getKc(int plantAge) {
   if (plantAge <= 30) {
     return 0.60;
@@ -378,9 +363,6 @@ bool calculateETC(float tmax, float tmin, float ra, float kc, float &eto, float 
   return true;
 }
 
-// =====================================================
-// FUZZY MEMBERSHIP - SOIL
-// =====================================================
 float mfSoilKering(float x) {
   if (x <= 40) return 1.0;
   if (x > 40 && x < 60) return (60.0 - x) / (60.0 - 40.0);
@@ -401,9 +383,6 @@ float mfSoilBasah(float x) {
   return 1.0;
 }
 
-// =====================================================
-// FUZZY MEMBERSHIP - ETc
-// =====================================================
 float mfEtcRendah(float x) {
   if (x <= 1.7) return 1.0;
   if (x > 1.7 && x < 3.5) return (3.5 - x) / (3.5 - 1.7);
@@ -424,9 +403,6 @@ float mfEtcTinggi(float x) {
   return 1.0;
 }
 
-// =====================================================
-// FUZZY MEMBERSHIP - OUTPUT DURASI
-// =====================================================
 float mfDurasiSingkat(float x) {
   if (x <= 14) return 1.0;
   if (x > 14 && x < 30) return (30.0 - x) / (30.0 - 14.0);
@@ -447,14 +423,6 @@ float mfDurasiLama(float x) {
   return 1.0;
 }
 
-// =====================================================
-// FUZZY MAMDANI
-// Input:
-// - etcValue = ETc mm/hari
-// - soilValue = kelembapan tanah persen
-// Output:
-// - durasi irigasi detik
-// =====================================================
 float fuzzyMamdani(float etcValue, float soilValue) {
   float soilKering = mfSoilKering(soilValue);
   float soilLembap = mfSoilLembap(soilValue);
@@ -498,7 +466,6 @@ float fuzzyMamdani(float etcValue, float soilValue) {
   float numerator = 0.0;
   float denominator = 0.0;
 
-  // Defuzzifikasi centroid diskrit, domain 0-50 detik
   for (int x = 0; x <= 50; x++) {
     float muSingkat = min(outSingkat, mfDurasiSingkat(x));
     float muSedang = min(outSedang, mfDurasiSedang(x));
@@ -517,201 +484,290 @@ float fuzzyMamdani(float etcValue, float soilValue) {
   return numerator / denominator;
 }
 
-// =====================================================
-// OPEN-METEO API FETCH
-// =====================================================
-bool fetchOpenMeteoForecast(float latitude, float longitude, float &tmax, float &tmin) {
+bool fetchOpenMeteoHourlyForecast(float latitude, float longitude) {
   WiFiClient client;
   HTTPClient http;
+
+  // Reset array
+  for (int i = 0; i < 24; i++) {
+    forecastHourlyTemp[i] = 0.0;
+    validForecastTemp[i] = false;
+  }
 
   String url = "http://api.open-meteo.com/v1/forecast?latitude=";
   url += String(latitude, 6);
   url += "&longitude=";
   url += String(longitude, 6);
-  url += "&daily=temperature_2m_max,temperature_2m_min&forecast_days=1&timezone=Asia%2FJakarta";
+  url += "&hourly=temperature_2m&forecast_days=1&timezone=Asia%2FJakarta";
 
-  Serial.println("[METEO] Fetching forecast...");
-  Serial.print("[METEO] URL: ");
-  Serial.println(url);
 
   http.begin(client, url);
-  http.setTimeout(10000); // 10 detik timeout
+  http.setTimeout(15000); // 15 detik timeout
 
   int httpCode = http.GET();
 
   if (httpCode == HTTP_CODE_OK) {
     String payload = http.getString();
-    Serial.println("[METEO] Response received");
 
-    DynamicJsonDocument doc(2048);
+    DynamicJsonDocument doc(4096); // Lebih besar untuk data hourly
     DeserializationError error = deserializeJson(doc, payload);
 
     if (error) {
-      Serial.print("[METEO] JSON parse error: ");
-      Serial.println(error.c_str());
       http.end();
       return false;
     }
 
-    if (doc.containsKey("daily")) {
-      JsonObject daily = doc["daily"];
+    if (doc.containsKey("hourly")) {
+      JsonObject hourly = doc["hourly"];
       
-      if (daily.containsKey("temperature_2m_max") && daily.containsKey("temperature_2m_min")) {
-        JsonArray maxArray = daily["temperature_2m_max"];
-        JsonArray minArray = daily["temperature_2m_min"];
+      if (hourly.containsKey("temperature_2m")) {
+        JsonArray tempArray = hourly["temperature_2m"];
 
-        if (maxArray.size() > 0 && minArray.size() > 0) {
-          tmax = maxArray[0];
-          tmin = minArray[0];
-
-          Serial.print("[METEO] Forecast Tmax: ");
-          Serial.println(tmax);
-          Serial.print("[METEO] Forecast Tmin: ");
-          Serial.println(tmin);
-
-          http.end();
-          return true;
+        int count = min((int)tempArray.size(), 24);
+        for (int i = 0; i < count; i++) {
+          forecastHourlyTemp[i] = tempArray[i];
+          validForecastTemp[i] = true;
         }
+
+
+        http.end();
+        return true;
       }
     }
 
-    Serial.println("[METEO] Invalid response structure");
     http.end();
     return false;
 
   } else {
-    Serial.print("[METEO] HTTP error: ");
-    Serial.println(httpCode);
     http.end();
     return false;
   }
 }
 
-// =====================================================
-// ETC CORRECTION CALCULATION
-// =====================================================
-void calculateCorrectedETc() {
-  Serial.println("\n[CORR] === ETc CORRECTION ===");
+bool loadYesterdayHourlyTemperature(String yesterdayDate) {
+  if (!Firebase.ready()) return false;
 
-  // Baca ETc kemarin dari Firebase
-  if (Firebase.ready()) {
-    if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/yesterday/etc_value")) {
-      yesterdayETc = fbdo.floatData();
-      Serial.print("[CORR] Yesterday ETc: ");
-      Serial.println(yesterdayETc);
+
+  // Reset array
+  for (int i = 0; i < 24; i++) {
+    sensorYesterdayTemp[i] = 0.0;
+    validYesterdayTemp[i] = false;
+  }
+
+  int loadedCount = 0;
+
+  for (int hour = 0; hour < 24; hour++) {
+    String hourKey = "h_";
+    if (hour < 10) {
+      hourKey += "0" + String(hour);
     } else {
-      yesterdayETc = latestETc; // fallback ke ETc saat ini
-      Serial.println("[CORR] No yesterday data, using current ETc");
+      hourKey += String(hour);
+    }
+
+    String path = "/sensor_data/hourly/" + yesterdayDate + "/" + hourKey + "/temperature";
+
+    if (Firebase.RTDB.getFloat(&fbdo, path.c_str())) {
+      float temp = fbdo.floatData();
+      if (temp > -50 && temp < 100) {
+        sensorYesterdayTemp[hour] = temp;
+        validYesterdayTemp[hour] = true;
+        loadedCount++;
+      }
     }
   }
 
-  // Jika belum ada forecast atau sudah lewat 1 jam, coba fetch lagi
-  if (!forecastValid || (millis() - lastForecastAttempt >= forecastRetryInterval)) {
-    lastForecastAttempt = millis();
-    
-    forecastValid = fetchOpenMeteoForecast(latestLatitude, latestLongitude, forecastTmax, forecastTmin);
 
-    if (forecastValid && Firebase.ready()) {
-      // Simpan forecast ke Firebase
-      FirebaseJson forecastJson;
-      forecastJson.set("tmax_forecast", forecastTmax);
-      forecastJson.set("tmin_forecast", forecastTmin);
-      forecastJson.set("timestamp", getTimestamp());
-      
-      Firebase.RTDB.setJSON(&fbdo, "/etc_calculation/forecast", &forecastJson);
-    }
+  return (loadedCount > 0);
+}
+
+void saveCorrectionFallback(String source) {
+  if (!Firebase.ready()) return;
+
+
+  FirebaseJson corrJson;
+  corrJson.set("corrected_etc", correctedETc);
+  corrJson.set("active_etc", activeETc);
+  corrJson.set("correction_date", getDateString());
+  corrJson.set("correction_method", "fallback");
+  corrJson.set("source", source);
+  corrJson.set("threshold", TEMP_CORRECTION_THRESHOLD);
+  corrJson.set("start_hour", START_HOUR);
+  corrJson.set("end_hour", END_HOUR);
+  
+  // Tambahkan data opsional jika tersedia
+  if (correctedTmax > -999.0) {
+    corrJson.set("corrected_tmax", correctedTmax);
   }
+  if (correctedTmin < 999.0) {
+    corrJson.set("corrected_tmin", correctedTmin);
+  }
+  
+  corrJson.set("timestamp", getTimestamp());
 
-  if (!forecastValid) {
-    Serial.println("[CORR] No valid forecast, using yesterday ETc directly");
-    correctedETc = yesterdayETc;
-    correctionRatio = 1.0;
-    latestETc = correctedETc;
+  Firebase.RTDB.setJSON(&fbdo, "/etc_calculation/corrected", &corrJson);
+}
+
+void calculateSelectiveCorrectedETc(String yesterdayDate) {
+
+  // Validasi data kemarin tersedia
+  if (yesterdayETc <= 0 || yesterdayTmax <= yesterdayTmin) {
+    correctedETc = realtimeETc > 0 ? realtimeETc : 4.0;
+    activeETc = correctedETc;
+    correctionDoneToday = true;
+    saveCorrectionFallback("fallback_invalid_yesterday_data");
     return;
   }
 
-  // Hitung ETc forecast dari prediksi cuaca
-  float etcForecast = 0.0;
-  float et0Forecast = 0.0;
-  
-  if (calculateETC(forecastTmax, forecastTmin, latestRa, latestKc, et0Forecast, etcForecast)) {
-    Serial.print("[CORR] ETc Forecast: ");
-    Serial.println(etcForecast);
-  } else {
-    Serial.println("[CORR] Failed to calculate forecast ETc");
-    correctedETc = yesterdayETc;
-    correctionRatio = 1.0;
-    latestETc = correctedETc;
-    return;
-  }
+  int plantAge = 71;
+  float latitude = -6.9757558;
+  float longitude = 107.5762;
 
-  // Hitung ETc baseline dari data kemarin (untuk referensi)
-  float yesterdayTmax = dailyTmax;
-  float yesterdayTmin = dailyTmin;
-  
-  // Coba baca Tmax/Tmin kemarin dari Firebase
   if (Firebase.ready()) {
-    if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/yesterday/tmax")) {
-      yesterdayTmax = fbdo.floatData();
+    if (Firebase.RTDB.getInt(&fbdo, "/plant_config/latest/plant_age")) {
+      plantAge = fbdo.intData();
     }
-    if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/yesterday/tmin")) {
-      yesterdayTmin = fbdo.floatData();
+    if (Firebase.RTDB.getFloat(&fbdo, "/plant_config/latest/latitude")) {
+      latitude = fbdo.floatData();
+    }
+    if (Firebase.RTDB.getFloat(&fbdo, "/plant_config/latest/longitude")) {
+      longitude = fbdo.floatData();
     }
   }
 
-  float etcBaseline = 0.0;
-  float et0Baseline = 0.0;
-  
-  if (calculateETC(yesterdayTmax, yesterdayTmin, latestRa, latestKc, et0Baseline, etcBaseline)) {
-    Serial.print("[CORR] ETc Baseline: ");
-    Serial.println(etcBaseline);
-  } else {
-    Serial.println("[CORR] Failed to calculate baseline ETc");
+  latestPlantAge = plantAge;
+  latestLatitude = latitude;
+  latestLongitude = longitude;
+
+  // Hitung Ra dan Kc untuk hari ini
+  struct tm timeinfo;
+  if (getTimeInfo(timeinfo)) {
+    int currentMonth = timeinfo.tm_mon + 1;
+    latestRa = getRa(latitude, currentMonth);
+    latestKc = getKc(plantAge);
+  }
+
+
+  // Fetch hourly forecast untuk hari ini
+  bool hourlyForecastValid = fetchOpenMeteoHourlyForecast(latitude, longitude);
+
+  if (!hourlyForecastValid) {
     correctedETc = yesterdayETc;
-    correctionRatio = 1.0;
-    latestETc = correctedETc;
+    activeETc = correctedETc;
+    correctionDoneToday = true;
+    saveCorrectionFallback("fallback_hourly_forecast_failed");
     return;
   }
 
-  // Hitung correction ratio
-  if (etcBaseline > 0.1) {
-    correctionRatio = etcForecast / etcBaseline;
-    correctionRatio = constrain(correctionRatio, 0.70, 1.30);
-  } else {
-    correctionRatio = 1.0;
+  // Load suhu per jam kemarin
+  bool yesterdayDataLoaded = loadYesterdayHourlyTemperature(yesterdayDate);
+
+  if (!yesterdayDataLoaded) {
+    correctedETc = yesterdayETc;
+    activeETc = correctedETc;
+    correctionDoneToday = true;
+    saveCorrectionFallback("fallback_yesterday_hourly_not_available");
+    return;
   }
 
-  // Hitung corrected ETc
-  correctedETc = yesterdayETc * correctionRatio;
+  // Koreksi selektif per jam
+  int validHourCount = 0;
+  int correctedHourCount = 0;
 
-  Serial.print("[CORR] Correction Ratio: ");
-  Serial.println(correctionRatio);
-  Serial.print("[CORR] Corrected ETc: ");
-  Serial.println(correctedETc);
+  correctedTmax = -999.0;
+  correctedTmin = 999.0;
 
-  // Update latestETc dengan corrected value
-  latestETc = correctedETc;
+  FirebaseJson hourlyCorrectionJson;
+  bool hasHourlyCorrectionLog = false;
 
-  // Simpan ke Firebase
+  for (int hour = START_HOUR; hour <= END_HOUR; hour++) {
+    if (validYesterdayTemp[hour] && validForecastTemp[hour]) {
+      float sensorTemp = sensorYesterdayTemp[hour];
+      float forecastTemp = forecastHourlyTemp[hour];
+      float deltaTemp = abs(forecastTemp - sensorTemp);
+
+      bool corrected = false;
+      float usedTemp = sensorTemp;
+
+      if (deltaTemp >= TEMP_CORRECTION_THRESHOLD) {
+        usedTemp = forecastTemp;
+        corrected = true;
+        correctedHourCount++;
+      }
+
+      correctedHourlyTemp[hour] = usedTemp;
+      validHourCount++;
+
+      // Update Tmax dan Tmin
+      if (usedTemp > correctedTmax) correctedTmax = usedTemp;
+      if (usedTemp < correctedTmin) correctedTmin = usedTemp;
+
+      String hourKey = "h_";
+      if (hour < 10) hourKey += "0";
+      hourKey += String(hour);
+
+      hourlyCorrectionJson.set(hourKey + "/hour", hour);
+      hourlyCorrectionJson.set(hourKey + "/sensor_yesterday_temp", sensorTemp);
+      hourlyCorrectionJson.set(hourKey + "/open_meteo_temp", forecastTemp);
+      hourlyCorrectionJson.set(hourKey + "/delta_temp", deltaTemp);
+      hourlyCorrectionJson.set(hourKey + "/used_temp", usedTemp);
+      hourlyCorrectionJson.set(hourKey + "/corrected", corrected);
+      hasHourlyCorrectionLog = true;
+    }
+  }
+
+  if (Firebase.ready() && hasHourlyCorrectionLog) {
+    String hourlyPath = "/etc_calculation/hourly_correction/" + getDateString();
+    Firebase.RTDB.setJSON(&fbdo, hourlyPath.c_str(), &hourlyCorrectionJson);
+  }
+
+
+  // Validasi data cukup
+  if (validHourCount < 6) {
+    correctedETc = yesterdayETc;
+    activeETc = correctedETc;
+    correctionDoneToday = true;
+    saveCorrectionFallback("fallback_not_enough_valid_hourly_data");
+    return;
+  }
+
+  // Hitung ETc dari correctedTmax dan correctedTmin
+
+  float correctedET0 = 0.0;
+  if (calculateETC(correctedTmax, correctedTmin, latestRa, latestKc, correctedET0, correctedETc)) {
+  } else {
+    correctedETc = yesterdayETc;
+    activeETc = correctedETc;
+    correctionDoneToday = true;
+    saveCorrectionFallback("fallback_calculate_etc_failed");
+    return;
+  }
+
+  // Set activeETc
+  activeETc = correctedETc;
+
+
+  // Simpan hasil ke Firebase
   if (Firebase.ready()) {
     FirebaseJson corrJson;
-    corrJson.set("yesterday_etc", yesterdayETc);
-    corrJson.set("etc_forecast", etcForecast);
-    corrJson.set("etc_baseline", etcBaseline);
-    corrJson.set("correction_ratio", correctionRatio);
     corrJson.set("corrected_etc", correctedETc);
-    corrJson.set("source", "open_meteo");
+    corrJson.set("active_etc", activeETc);
+    corrJson.set("corrected_tmax", correctedTmax);
+    corrJson.set("corrected_tmin", correctedTmin);
+    corrJson.set("correction_date", getDateString());
+    corrJson.set("correction_method", "selective_hourly_temperature");
+    corrJson.set("threshold", TEMP_CORRECTION_THRESHOLD);
+    corrJson.set("start_hour", START_HOUR);
+    corrJson.set("end_hour", END_HOUR);
+    corrJson.set("valid_hour_count", validHourCount);
+    corrJson.set("corrected_hour_count", correctedHourCount);
     corrJson.set("timestamp", getTimestamp());
 
     Firebase.RTDB.setJSON(&fbdo, "/etc_calculation/corrected", &corrJson);
   }
 
-  Serial.println("[CORR] ======================");
+  correctionDoneToday = true;
 }
 
-// =====================================================
-// SENSOR READ
-// =====================================================
 void readSensors() {
   soilRaw = analogRead(sensorPin);
   soilPercent = convertSoilRawToPercent(soilRaw);
@@ -719,8 +775,6 @@ void readSensors() {
   sensors.requestTemperatures();
   float tempRead = sensors.getTempCByIndex(0);
 
-  Serial.print("Temp Raw: ");
-  Serial.println(tempRead); 
   
   if (tempRead > -50 && tempRead < 100) {
     currentTemp = tempRead;
@@ -728,136 +782,129 @@ void readSensors() {
     struct tm timeinfo;
 
     if (getTimeInfo(timeinfo)) {
-      // Deteksi ganti hari - simpan ETc kemarin sebelum reset
-      if (timeinfo.tm_yday != lastResetYday) {
-        Serial.println("\n[ETC] === DAY CHANGE DETECTED ===");
-        
-        // Simpan ETc hari ini sebagai "yesterday" untuk besok
-        if (Firebase.ready() && latestETc > 0) {
-          FirebaseJson yesterdayJson;
-          yesterdayJson.set("etc_value", latestETc);
-          yesterdayJson.set("tmax", dailyTmax);
-          yesterdayJson.set("tmin", dailyTmin);
-          yesterdayJson.set("date", getDateString());
-          yesterdayJson.set("timestamp", getTimestamp());
+      if (timeinfo.tm_yday != lastResetYday && lastResetYday != -1) {
 
-          if (Firebase.RTDB.setJSON(&fbdo, "/etc_calculation/yesterday", &yesterdayJson)) {
-            Serial.println("[ETC] Yesterday ETc saved");
-          }
+        String yesterdayDate = previousDate;
+        if (yesterdayDate == "") {
+          yesterdayDate = getDateString();
         }
 
-        // Reset Tmax/Tmin untuk hari baru
+        if (realtimeETc > 0 && dailyTmax > dailyTmin) {
+          yesterdayETc = realtimeETc;
+          yesterdayTmax = dailyTmax;
+          yesterdayTmin = dailyTmin;
+
+          if (Firebase.ready()) {
+            FirebaseJson yesterdayJson;
+            yesterdayJson.set("etc_value", yesterdayETc);
+            yesterdayJson.set("tmax", yesterdayTmax);
+            yesterdayJson.set("tmin", yesterdayTmin);
+            yesterdayJson.set("date", yesterdayDate); 
+            yesterdayJson.set("timestamp", getTimestamp());
+
+            if (Firebase.RTDB.setJSON(&fbdo, "/etc_calculation/yesterday", &yesterdayJson)) {
+            }
+          } else {
+          }
+
+        }
+
+        calculateSelectiveCorrectedETc(yesterdayDate);
+
         lastResetYday = timeinfo.tm_yday;
         dailyTmax = currentTemp;
         dailyTmin = currentTemp;
         
-        // Reset forecast flag untuk fetch ulang
-        forecastValid = false;
-        
-        Serial.println("[ETC] Tmax/Tmin reset for new day");
-        Serial.println("[ETC] ============================");
       } else {
+        // Update Tmax/Tmin sepanjang hari
         if (currentTemp > dailyTmax) dailyTmax = currentTemp;
         if (currentTemp < dailyTmin) dailyTmin = currentTemp;
       }
+
+      previousDate = getDateString();
     }
   }
 
-  Serial.println("\n=== SENSOR ===");
-  Serial.print("Soil Raw: ");
-  Serial.println(soilRaw);
 
-  Serial.print("Soil Percent: ");
-  Serial.println(soilPercent);
 
-  Serial.print("Temperature: ");
-  Serial.println(currentTemp);
 
-  Serial.print("Tmax: ");
-  Serial.println(dailyTmax);
 
-  Serial.print("Tmin: ");
-  Serial.println(dailyTmin);
-  Serial.println("==============");
 }
 
-// =====================================================
-// FIREBASE - SENSOR DATA
-// =====================================================
 void updateSensorLatest() {
   if (!Firebase.ready()) return;
+
+  struct tm timeinfo;
+  if (!getTimeInfo(timeinfo)) return;
+
+  int currentHour = timeinfo.tm_hour;
 
   FirebaseJson json;
   json.set("soil_moisture", soilPercent);
   json.set("temperature", currentTemp);
+  json.set("hour", currentHour);
   json.set("timestamp", getTimestamp());
 
   // Update latest
   if (Firebase.RTDB.setJSON(&fbdo, "/sensor_data/latest", &json)) {
-    Serial.println("Sensor latest updated");
   } else {
-    Serial.print("Sensor latest error: ");
-    Serial.println(fbdo.errorReason());
   }
 
-  // History & Daily log - simpan setiap jam dengan format data_001, data_002, dst
-  struct tm timeinfo;
-  if (getTimeInfo(timeinfo)) {
-    if (timeinfo.tm_min == 0 && timeinfo.tm_hour != lastSavedHour) {
-      lastSavedHour = timeinfo.tm_hour;
+  // History & Daily log & Hourly - simpan setiap jam
+  if (timeinfo.tm_min == 0 && timeinfo.tm_hour != lastSavedHour) {
+    lastSavedHour = timeinfo.tm_hour;
 
-      String dateStr = getDateString();
+    String dateStr = getDateString();
 
-      // Reset counter jika ganti hari
-      if (dateStr != lastHistoryDate) {
-        lastHistoryDate = dateStr;
-        hourlyDataCounter = 0;
-      }
+    // Reset counter jika ganti hari
+    if (dateStr != lastHistoryDate) {
+      lastHistoryDate = dateStr;
+      hourlyDataCounter = 0;
+    }
 
-      hourlyDataCounter++;
-      
-      // Format: data_001, data_002, ..., data_024
-      String dataKey = "data_";
-      if (hourlyDataCounter < 10) {
-        dataKey += "00" + String(hourlyDataCounter);
-      } else if (hourlyDataCounter < 100) {
-        dataKey += "0" + String(hourlyDataCounter);
-      } else {
-        dataKey += String(hourlyDataCounter);
-      }
+    hourlyDataCounter++;
+    String dataKey = "data_";
+    if (hourlyDataCounter < 10) {
+      dataKey += "00" + String(hourlyDataCounter);
+    } else if (hourlyDataCounter < 100) {
+      dataKey += "0" + String(hourlyDataCounter);
+    } else {
+      dataKey += String(hourlyDataCounter);
+    }
 
-      // Simpan ke history
-      String historyPath = "/sensor_data/history/" + dateStr + "/" + dataKey;
-      if (Firebase.RTDB.setJSON(&fbdo, historyPath.c_str(), &json)) {
-        Serial.print("History saved: ");
-        Serial.println(dataKey);
-      } else {
-        Serial.print("History error: ");
-        Serial.println(fbdo.errorReason());
-      }
+    // Simpan ke history
+    String historyPath = "/sensor_data/history/" + dateStr + "/" + dataKey;
+    if (Firebase.RTDB.setJSON(&fbdo, historyPath.c_str(), &json)) {
+    } else {
+    }
 
-      // Simpan ke daily_log dengan push key
-      String dailyLogPath = "/sensor_data/daily_log/" + dateStr;
-      if (Firebase.RTDB.pushJSON(&fbdo, dailyLogPath.c_str(), &json)) {
-        Serial.println("Daily log saved");
-      } else {
-        Serial.print("Daily log error: ");
-        Serial.println(fbdo.errorReason());
-      }
+    // Simpan ke daily_log dengan push key
+    String dailyLogPath = "/sensor_data/daily_log/" + dateStr;
+    if (Firebase.RTDB.pushJSON(&fbdo, dailyLogPath.c_str(), &json)) {
+    } else {
+    }
+
+    // Simpan ke hourly dengan key h_HH
+    String hourKey = "h_";
+    if (currentHour < 10) {
+      hourKey += "0" + String(currentHour);
+    } else {
+      hourKey += String(currentHour);
+    }
+
+    String hourlyPath = "/sensor_data/hourly/" + dateStr + "/" + hourKey;
+    if (Firebase.RTDB.setJSON(&fbdo, hourlyPath.c_str(), &json)) {
+    } else {
     }
   }
 }
 
-// =====================================================
-// FIREBASE - ETc CALCULATION
-// =====================================================
 void updateEtcCalculation() {
   if (!Firebase.ready()) return;
 
   struct tm timeinfo;
 
   if (!getTimeInfo(timeinfo)) {
-    Serial.println("[ETC] Time not ready, skip ETc");
     return;
   }
 
@@ -894,13 +941,18 @@ void updateEtcCalculation() {
   latestRa = ra;
 
   if (etcValid) {
-    latestET0 = eto;
-    latestETc = etc;
+    realtimeET0 = eto;
+    realtimeETc = etc;
+  }
+
+  if (activeETc <= 0) {
+    activeETc = realtimeETc;
   }
 
   FirebaseJson json;
-  json.set("eto_value", latestET0);
-  json.set("etc_value", latestETc);
+  json.set("eto_value", realtimeET0);
+  json.set("etc_value", realtimeETc);
+  json.set("active_etc", activeETc);
   json.set("tmax", dailyTmax);
   json.set("tmin", dailyTmin);
   json.set("tmean", (dailyTmax + dailyTmin) / 2.0);
@@ -913,53 +965,19 @@ void updateEtcCalculation() {
   json.set("timestamp", getTimestamp());
 
   if (Firebase.RTDB.setJSON(&fbdo, "/etc_calculation/latest", &json)) {
-    Serial.println("[ETC] Latest updated");
   } else {
-    Serial.print("[ETC] Latest error: ");
-    Serial.println(fbdo.errorReason());
   }
 
   if (timeinfo.tm_min == 0 && timeinfo.tm_hour != lastEtcHistoryHour) {
     lastEtcHistoryHour = timeinfo.tm_hour;
 
     if (Firebase.RTDB.pushJSON(&fbdo, "/etc_calculation/history", &json)) {
-      Serial.println("[ETC] History saved");
     } else {
-      Serial.print("[ETC] History error: ");
-      Serial.println(fbdo.errorReason());
     }
   }
 
-  Serial.println("\n=== ETc ===");
-  Serial.print("Plant Age: ");
-  Serial.println(latestPlantAge);
-
-  Serial.print("Latitude: ");
-  Serial.println(latestLatitude);
-
-  Serial.print("Longitude: ");
-  Serial.println(latestLongitude);
-
-  Serial.print("Ra: ");
-  Serial.println(latestRa);
-
-  Serial.print("Kc: ");
-  Serial.println(latestKc);
-
-  Serial.print("ET0: ");
-  Serial.println(latestET0);
-
-  Serial.print("ETc: ");
-  Serial.println(latestETc);
-  Serial.println("===========");
-
-  // Hitung corrected ETc dengan prediksi cuaca
-  calculateCorrectedETc();
 }
 
-// =====================================================
-// FIREBASE - FUZZY RESULT
-// =====================================================
 void saveFuzzyResult(float etcValue, float soilValue, int durationSec) {
   if (!Firebase.ready()) return;
 
@@ -970,23 +988,14 @@ void saveFuzzyResult(float etcValue, float soilValue, int durationSec) {
   json.set("timestamp", getTimestamp());
 
   if (Firebase.RTDB.setJSON(&fbdo, "/fuzzy_result/latest", &json)) {
-    Serial.println("Fuzzy latest updated");
   } else {
-    Serial.print("Fuzzy latest error: ");
-    Serial.println(fbdo.errorReason());
   }
 
   if (Firebase.RTDB.pushJSON(&fbdo, "/fuzzy_result/history", &json)) {
-    Serial.println("Fuzzy history saved");
   } else {
-    Serial.print("Fuzzy history error: ");
-    Serial.println(fbdo.errorReason());
   }
 }
 
-// =====================================================
-// FIREBASE - IRRIGATION LOG
-// =====================================================
 int getFlowRate() {
   int flowRate = 20;
 
@@ -1011,10 +1020,7 @@ void saveIrrigationLog(String mode, String startTime, String endTime, int durati
 
   // Update latest
   if (Firebase.RTDB.setJSON(&fbdo, "/irrigation_log/latest", &json)) {
-    Serial.println("Irrigation latest updated");
   } else {
-    Serial.print("Irrigation latest error: ");
-    Serial.println(fbdo.errorReason());
   }
 
   // Simpan ke history dengan struktur: /irrigation_log/history/{tanggal}/{pushKey}
@@ -1022,24 +1028,16 @@ void saveIrrigationLog(String mode, String startTime, String endTime, int durati
   String historyPath = "/irrigation_log/history/" + dateStr;
 
   if (Firebase.RTDB.pushJSON(&fbdo, historyPath.c_str(), &json)) {
-    Serial.println("Irrigation history saved");
   } else {
-    Serial.print("Irrigation history error: ");
-    Serial.println(fbdo.errorReason());
   }
 }
 
-// =====================================================
-// PUMP CONTROL
-// =====================================================
 void startPump(int durationSec, String mode) {
   if (pumpRunning) {
-    Serial.println("Pump already running");
     return;
   }
 
   if (durationSec <= 0) {
-    Serial.println("Duration 0, pump not started");
     return;
   }
 
@@ -1058,18 +1056,7 @@ void startPump(int durationSec, String mode) {
 
   digitalWrite(RELAY_PIN, PUMP_ON);
 
-  if (Firebase.ready()) {
-    Firebase.RTDB.setBool(&fbdo, "/system_control/pump_status", true);
-  }
 
-  Serial.println("\n=== PUMP START ===");
-  Serial.print("Mode: ");
-  Serial.println(runningMode);
-  Serial.print("Duration: ");
-  Serial.println(runningDurationSec);
-  Serial.print("Water Volume: ");
-  Serial.println(runningWaterVolume);
-  Serial.println("==================");
 }
 
 void updatePump() {
@@ -1081,43 +1068,13 @@ void updatePump() {
 
     // Catat waktu pompa berhenti untuk cooldown
     lastPumpStopMillis = millis();
-
     String endTime = getTimestamp();
-
-    if (Firebase.ready()) {
-      Firebase.RTDB.setBool(&fbdo, "/system_control/pump_status", false);
-    }
-
     saveIrrigationLog(runningMode, pumpStartTime, endTime, runningDurationSec, runningWaterVolume);
 
-    Serial.println("\n=== PUMP STOP ===");
-    Serial.println("=================");
   }
 }
 
-void handleManualPump() {
-  if (!Firebase.ready()) return;
-  if (pumpRunning) return;
 
-  if (Firebase.RTDB.getBool(&fbdo, "/system_control/pump_status")) {
-    bool pumpStatus = fbdo.boolData();
-
-    if (pumpStatus) {
-      digitalWrite(RELAY_PIN, PUMP_ON);
-      Serial.println("Manual Pump: ON");
-    } else {
-      digitalWrite(RELAY_PIN, PUMP_OFF);
-      Serial.println("Manual Pump: OFF");
-    }
-  } else {
-    Serial.print("Manual pump read error: ");
-    Serial.println(fbdo.errorReason());
-  }
-}
-
-// =====================================================
-// SCHEDULE CHECK
-// =====================================================
 bool isScheduleNow(String &scheduleKey) {
   if (!Firebase.ready()) return false;
 
@@ -1157,137 +1114,145 @@ bool isScheduleNow(String &scheduleKey) {
   return false;
 }
 
-// =====================================================
-// AUTO FUZZY IRRIGATION
-// =====================================================
 void runEtcFuzzyIrrigation() {
   if (pumpRunning) return;
 
-  float durationFloat = fuzzyMamdani(latestETc, soilPercent);
+  float durationFloat = fuzzyMamdani(activeETc, soilPercent);
   int durationSec = round(durationFloat);
 
   durationSec = constrain(durationSec, 0, 50);
 
-  Serial.println("\n=== FUZZY RESULT ===");
-  Serial.print("ETc: ");
-  Serial.println(latestETc);
 
-  Serial.print("Soil: ");
-  Serial.println(soilPercent);
 
-  Serial.print("Duration: ");
-  Serial.println(durationSec);
-  Serial.println("====================");
 
-  saveFuzzyResult(latestETc, soilPercent, durationSec);
+  saveFuzzyResult(activeETc, soilPercent, durationSec);
 
   if (durationSec > 0) {
     startPump(durationSec, "ETC_FUZZY");
   }
 }
 
-void runFuzzyOnlyIrrigation() {
-  if (pumpRunning) return;
+void startThresholdPump() {
+  digitalWrite(RELAY_PIN, PUMP_ON);
+  thresholdPumpRunning = true;
+  thresholdPumpStartMillis = millis();
+  thresholdPumpStartTime = getTimestamp();
 
-  int durationSec = 0;
-
-  if (soilPercent <= 40) {
-    durationSec = 45;
-  } else if (soilPercent > 40 && soilPercent < 80) {
-    durationSec = 30;
-  } else {
-    durationSec = 14;
-  }
-
-  saveFuzzyResult(0.0, soilPercent, durationSec);
-
-  if (durationSec > 0) {
-    startPump(durationSec, "FUZZY_ONLY");
-  }
 }
 
-// =====================================================
-// NO_FUZZY_ETC MODE HANDLER
-// =====================================================
-void handleNoFuzzyEtc() {
-  if (pumpRunning) {
-    Serial.println("Pump running, skip NO_FUZZY_ETC check");
+void stopThresholdPump(String stopReason) {
+  digitalWrite(RELAY_PIN, PUMP_OFF);
+
+  if (!thresholdPumpRunning) {
     return;
   }
 
-  Serial.println("\n=== NO_FUZZY_ETC MODE ===");
-  Serial.print("Soil: ");
-  Serial.println(soilPercent);
+  thresholdPumpRunning = false;
+  lastPumpStopMillis = millis();
 
-  if (soilPercent < 40) {
-    // Cek cooldown - pastikan sudah lewat 60 detik sejak pompa terakhir berhenti
-    if (lastPumpStopMillis > 0 && (millis() - lastPumpStopMillis < pumpCooldownMillis)) {
-      unsigned long remainingCooldown = (pumpCooldownMillis - (millis() - lastPumpStopMillis)) / 1000;
-      Serial.print("Cooldown active, wait ");
-      Serial.print(remainingCooldown);
-      Serial.println(" seconds");
-      Serial.println("=========================");
-      return;
-    }
+  String endTime = getTimestamp();
+  unsigned long durationMs = millis() - thresholdPumpStartMillis;
+  int durationSec = durationMs / 1000;
 
-    // Tanah kering - hitung durasi dengan fuzzy Mamdani
-    float durationFloat = fuzzyMamdani(latestETc, soilPercent);
-    int durationSec = round(durationFloat);
-    durationSec = constrain(durationSec, 0, 50);
-
-    Serial.println("Soil < 40 (Kering) - Calculating irrigation");
-    Serial.print("ETc: ");
-    Serial.println(latestETc);
-    Serial.print("Duration: ");
-    Serial.println(durationSec);
-    Serial.println("=========================");
-
-    // Simpan hasil fuzzy
-    saveFuzzyResult(latestETc, soilPercent, durationSec);
-
-    // Nyalakan pompa (startPump sudah handle Firebase pump_status)
-    if (durationSec > 0) {
-      startPump(durationSec, "NO_FUZZY_ETC");
-    }
-  } else {
-    // Tanah lembap/basah - pastikan pompa mati
-    Serial.println("Soil >= 40 (Lembap/Basah) - Pump OFF");
-
-    digitalWrite(RELAY_PIN, PUMP_OFF);
-
-    // Update pump_status ke false di Firebase
-    if (Firebase.ready()) {
-      if (Firebase.RTDB.setBool(&fbdo, "/system_control/pump_status", false)) {
-        Serial.println("Pump status set to FALSE");
-      }
-    }
-    Serial.println("=========================");
+  if (durationSec <= 0) {
+    durationSec = 1;
   }
+
+  int waterVolume = durationSec * getFlowRate();
+
+  if (Firebase.ready()) {
+    FirebaseJson json;
+    json.set("duration", durationSec);
+    json.set("start_time", thresholdPumpStartTime);
+    json.set("end_time", endTime);
+    json.set("mode", "NO_ETC_FUZZY");
+    json.set("water_volume", waterVolume);
+    json.set("threshold_min", 60);
+    json.set("final_soil_moisture", soilPercent);
+    json.set("stop_reason", stopReason);
+
+    if (Firebase.RTDB.setJSON(&fbdo, "/irrigation_log/latest", &json)) {
+    } else {
+    }
+
+    String dateStr = getDateString();
+    String historyPath = "/irrigation_log/history/" + dateStr;
+
+    if (Firebase.RTDB.pushJSON(&fbdo, historyPath.c_str(), &json)) {
+    } else {
+    }
+  }
+
 }
 
-// =====================================================
-// SYSTEM CONTROL
-// =====================================================
+void handleNoFuzzyEtc() {
+
+  if (pumpRunning) {
+    return;
+  }
+
+  if (soilPercent <= 60) {
+    if (!thresholdPumpRunning) {
+      startThresholdPump();
+    } else {
+      digitalWrite(RELAY_PIN, PUMP_ON);
+    }
+  } else if (soilPercent >= 70) {
+    if (thresholdPumpRunning) {
+      stopThresholdPump("soil_reached_70_percent");
+    } else {
+      digitalWrite(RELAY_PIN, PUMP_OFF);
+    }
+  } else {
+    if (thresholdPumpRunning) {
+    } else {
+    }
+  }
+
+}
+
 void checkSystemControl() {
   if (!Firebase.ready()) return;
 
-  String mode = "MANUAL";
+  bool systemStandby = false;
+  String mode = "ETC_FUZZY";
+
+  if (Firebase.RTDB.getBool(&fbdo, "/system_control/pump_status")) {
+    systemStandby = fbdo.boolData();
+  }
 
   if (Firebase.RTDB.getString(&fbdo, "/system_control/mode")) {
     mode = fbdo.stringData();
     mode.trim();
   }
 
-  Serial.println("\n=== SYSTEM MODE ===");
-  Serial.print("Mode: ");
-  Serial.println(mode);
-  Serial.println("===================");
 
-  if (mode == "MANUAL") {
-    handleManualPump();
-  } 
-  
-  else if (mode == "ETC_FUZZY") {
+  // pump_status adalah status standby sistem, bukan status relay aktual.
+  // Jika standby OFF, semua eksekusi pompa dihentikan.
+  if (!systemStandby) {
+    if (thresholdPumpRunning) {
+      stopThresholdPump("standby_off");
+    }
+
+    if (pumpRunning) {
+      digitalWrite(RELAY_PIN, PUMP_OFF);
+      pumpRunning = false;
+      lastPumpStopMillis = millis();
+
+      String endTime = getTimestamp();
+      saveIrrigationLog(runningMode + "_STOPPED_BY_STANDBY", pumpStartTime, endTime, runningDurationSec, runningWaterVolume);
+    }
+
+    digitalWrite(RELAY_PIN, PUMP_OFF);
+    return;
+  }
+
+  if (mode == "ETC_FUZZY") {
+    // Pastikan mode threshold tidak masih aktif ketika pindah ke ETC_FUZZY.
+    if (thresholdPumpRunning) {
+      stopThresholdPump("mode_changed_to_etc_fuzzy");
+    }
+
     String scheduleKey = "";
 
     if (isScheduleNow(scheduleKey)) {
@@ -1296,27 +1261,22 @@ void checkSystemControl() {
         runEtcFuzzyIrrigation();
       }
     }
-  } 
-  
-  else if (mode == "FUZZY_ONLY") {
-    String scheduleKey = "";
-
-    if (isScheduleNow(scheduleKey)) {
-      if (scheduleKey != lastScheduleRunKey) {
-        lastScheduleRunKey = scheduleKey;
-        runFuzzyOnlyIrrigation();
-      }
-    }
   }
-  
-  else if (mode == "NO_FUZZY_ETC") {
+
+  else if (mode == "NO_ETC_FUZZY" || mode == "NO_FUZZY_ETC") {
     handleNoFuzzyEtc();
+  }
+
+  else {
+    if (thresholdPumpRunning) {
+      stopThresholdPump("unknown_mode");
+    }
+
+    digitalWrite(RELAY_PIN, PUMP_OFF);
   }
 }
 
-// =====================================================
-// SETUP
-// =====================================================
+
 void setup() {
   Serial.begin(115200);
 
@@ -1329,7 +1289,6 @@ void setup() {
   WiFiManager wm;
   wm.autoConnect("Smart_Drip");
 
-  Serial.println("WiFi Connected");
 
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
   waitForTimeSync();
@@ -1343,36 +1302,121 @@ void setup() {
   Firebase.begin(&config, &auth);
   Firebase.reconnectWiFi(true);
 
-  Serial.println("System Ready");
 
-  // Fetch forecast pertama kali saat boot
-  Serial.println("\n[METEO] Initial forecast fetch...");
-  delay(2000); // Tunggu koneksi stabil
+
+  delay(2000);
+
+  String todayDate = "";
   
   if (Firebase.ready()) {
-    // Baca longitude dari Firebase
+    // Dapatkan tanggal hari ini
+    struct tm timeinfo;
+    if (getTimeInfo(timeinfo)) {
+      todayDate = getDateString();
+    }
+
+    // Baca longitude & latitude
     if (Firebase.RTDB.getFloat(&fbdo, "/plant_config/latest/longitude")) {
       latestLongitude = fbdo.floatData();
     }
     
-    // Baca latitude dari Firebase
     if (Firebase.RTDB.getFloat(&fbdo, "/plant_config/latest/latitude")) {
       latestLatitude = fbdo.floatData();
     }
+
+    // Baca ETc kemarin (selalu valid untuk koreksi)
+    if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/yesterday/etc_value")) {
+      yesterdayETc = fbdo.floatData();
+    }
+
+    // Baca Tmax/Tmin kemarin (selalu valid untuk koreksi)
+    if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/yesterday/tmax")) {
+      yesterdayTmax = fbdo.floatData();
+    }
+
+    if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/yesterday/tmin")) {
+      yesterdayTmin = fbdo.floatData();
+    }
+
+    // Baca activeETc terakhir HANYA jika correction_date = hari ini
+    String correctionDate = "";
+    if (Firebase.RTDB.getString(&fbdo, "/etc_calculation/corrected/correction_date")) {
+      correctionDate = fbdo.stringData();
+    }
+
+    if (correctionDate == todayDate) {
+      // Koreksi sudah dilakukan hari ini, gunakan activeETc yang ada
+      if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/corrected/active_etc")) {
+        activeETc = fbdo.floatData();
+        correctionDoneToday = true;
+      }
+    } else {
+      // Koreksi belum dilakukan hari ini atau data lama
+      activeETc = 0.0;
+      correctionDoneToday = false;
+    }
+
+    // Restore Tmax/Tmin hari ini HANYA jika calculation_date = hari ini
+    String calculationDate = "";
+    if (Firebase.RTDB.getString(&fbdo, "/etc_calculation/latest/calculation_date")) {
+      calculationDate = fbdo.stringData();
+    }
+
+    if (calculationDate == todayDate) {
+      // Data hari ini, restore Tmax/Tmin
+      if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/latest/tmax")) {
+        float savedTmax = fbdo.floatData();
+        if (savedTmax > dailyTmax && savedTmax < 100) {
+          dailyTmax = savedTmax;
+        }
+      }
+
+      if (Firebase.RTDB.getFloat(&fbdo, "/etc_calculation/latest/tmin")) {
+        float savedTmin = fbdo.floatData();
+        if (savedTmin < dailyTmin && savedTmin > -50) {
+          dailyTmin = savedTmin;
+        }
+      }
+    } else {
+    }
   }
-  
-  forecastValid = fetchOpenMeteoForecast(latestLatitude, latestLongitude, forecastTmax, forecastTmin);
-  
-  if (forecastValid) {
-    Serial.println("[METEO] Initial forecast success");
-  } else {
-    Serial.println("[METEO] Initial forecast failed, will retry later");
+
+
+  // Inisialisasi lastResetYday dengan hari ini untuk mencegah deteksi ganti hari palsu
+  struct tm timeinfo;
+  if (getTimeInfo(timeinfo)) {
+    lastResetYday = timeinfo.tm_yday;
+    previousDate = getDateString();
   }
+
+  // Jalankan koreksi selektif jika belum dilakukan hari ini
+  if (!correctionDoneToday && yesterdayETc > 0) {
+    
+    // Dapatkan tanggal kemarin yang benar
+    String yesterdayDate = getYesterdayDateString();
+    
+    if (yesterdayDate != "") {
+      calculateSelectiveCorrectedETc(yesterdayDate);
+    } else {
+      correctedETc = yesterdayETc;
+      activeETc = correctedETc;
+      correctionDoneToday = true;
+      saveCorrectionFallback("fallback_invalid_yesterday_date");
+    }
+  } else if (activeETc <= 0) {
+    // Jika activeETc belum diset sama sekali, gunakan fallback
+    if (yesterdayETc > 0) {
+      activeETc = yesterdayETc;
+    } else {
+      activeETc = 4.0; // Default fallback
+    }
+    correctedETc = activeETc;
+    correctionDoneToday = true;
+    saveCorrectionFallback("fallback_no_yesterday_data");
+  }
+
 }
 
-// =====================================================
-// LOOP
-// =====================================================
 void loop() {
   unsigned long nowMillis = millis();
 
